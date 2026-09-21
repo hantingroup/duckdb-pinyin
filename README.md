@@ -1,7 +1,8 @@
 # duckdb-pinyin
 
-A DuckDB extension that adds a **`PINYIN`** column type and **`pinyin_match`**,
-for filtering Chinese text by how it sounds rather than how it is written.
+A DuckDB extension that adds a **`PINYIN`** column type, **`pinyin_match`** and
+**`pinyin_pattern`**, for filtering Chinese text by how it sounds rather than how
+it is written.
 
 `PINYIN` is an alias of `USMALLINT`, so a syllable costs the two bytes an integer
 already cost, and there is no separate storage path to keep working. Filtering
@@ -88,7 +89,7 @@ which gives these masks:
 
 | field    | mask       | meaning                                                                                                                         |
 | -------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| 声母     | `0x801F` | base plus the variant bit, so `ch` is one value, not `c` + something                                                         |
+| 声母     | `0x801F` | base plus the variant bit, so `ch` is one value, not `c` + something                                                        |
 | 韵母     | `0x7F00` |                                                                                                                                 |
 | 声调     | `0x00E0` | `0x00` no tone written, `0x20` an explicit `0`, `0x60` 轻声, `0x80` 阴平, `0xA0` 阳平, `0xC0` 上声, `0xE0` 去声 |
 | syllable | `0xFF1F` | everything but the 声调                                                                                                         |
@@ -160,6 +161,10 @@ SELECT * FROM t WHERE pinyin_match(s, 'p?');    -- 声母 p
 SELECT * FROM t WHERE pinyin_match(s, '?1');    -- 阴平
 SELECT * FROM t WHERE pinyin_match(s, '?ang');  -- 韵母 ang
 ```
+
+That table is exactly what a pattern compiles to, and `pinyin_pattern` (below)
+returns it rather than performing the compare — which is how a filter can be
+written with no function call in it at all.
 
 The first parameter is declared as the `PINYIN` type itself, so a `PINYIN` value
 and a `VARCHAR` column both bind through the type's own parse:
@@ -235,6 +240,84 @@ Three things worth knowing:
   carries that initial and `&` currently matches nothing. It is parsed, and kept,
   because it is the reference's glyph and would be the right spelling if erhua
   were ever added.
+
+### `pinyin_pattern(VARCHAR) -> STRUCT(mask USMALLINT, value USMALLINT)`
+
+The table under `pinyin_match` is what a pattern compiles to, and this hands it
+back instead of performing the compare:
+
+```sql
+SELECT pinyin_pattern('?ang');   -- {'mask': 32512, 'value': 1536}
+```
+
+That is the fast path, and the reason is not the function but where it sits. Its
+argument is a literal, so the call contains no column, so DuckDB's constant
+folding evaluates it once while planning and drops it. What is left is the
+compare itself — ordinary bitwise SQL that the engine runs over the column
+instead of calling back into the extension once per row:
+
+```sql
+SELECT * FROM t WHERE pinyin_match(s, '?ang');                    -- ~20 ms
+SELECT * FROM t WHERE (s & pinyin_pattern('?ang').mask)
+                    = pinyin_pattern('?ang').value;               --  ~5 ms
+```
+
+over 20.8M syllables, on this machine. The second one's plan holds no call at
+all, only `((CAST(s AS USMALLINT) & 32512) = 1536)`. `pinyin_match` cannot fold,
+because its first argument is the column, so its call can never leave the
+per-row path.
+
+The pattern is written twice above and is still evaluated once. A macro writes
+it once:
+
+```sql
+CREATE MACRO pinyin_like(s, pat) AS
+    ((s & pinyin_pattern(pat).mask) = pinyin_pattern(pat).value);
+
+SELECT * FROM t WHERE pinyin_like(s, '?ang');
+```
+
+Macros are expanded while binding, before the optimizer runs, so this folds
+exactly as the written-out form does. The extension does not create the macro
+for you — a macro is a catalog object stored in the database, and an extension
+that wrote one on load would fail against a read-only database and collide with
+itself on a reload.
+
+A **non-literal** pattern does not fold — `pinyin_pattern(pat_column)` is called
+per row like any other function — so this only pays where the pattern is
+constant, which is the common case.
+
+#### Over a list, only the positional patterns
+
+`**` stands for any run of syllables, so `zhong ** guo` is not one masked
+compare over the list: there is no single mask to return, and those patterns
+stay with `pinyin_match`. A pattern that pins down a **position** does reduce,
+because the element at that position is one syllable:
+
+```sql
+-- p **  — starts with a 声母-p syllable
+SELECT * FROM phrases WHERE (p[1] & pinyin_pattern('p').mask)
+                        = pinyin_pattern('p').value;
+
+-- zhong ** guo  — 中, then anything, then 国
+SELECT * FROM phrases
+WHERE len(p) >= 2
+  AND (p[1]  & pinyin_pattern('zhong').mask) = pinyin_pattern('zhong').value
+  AND (p[-1] & pinyin_pattern('guo').mask)   = pinyin_pattern('guo').value;
+```
+
+That is again about twice as fast (5.7–7.1 ms against 8.6–12.0 ms over 4.45M
+phrases), though the absolute cost of the list overload is dominated by the
+list's own layout rather than by the match.
+
+Two differences to know, both from leaving the function behind:
+
+- `pinyin_match` answers `false` where the arithmetic answers `NULL` — for the
+  empty list, or for a list with no syllable at the position named. Both drop
+  the row from a `WHERE`, so this only shows if the result is projected.
+- A 声调 **class** still spans two codes and a variant-ignoring 声母 still has to
+  drop a bit (`s::USMALLINT & 192`, `& 31`), exactly as above. `pinyin_pattern`
+  does not widen what a pattern can say.
 
 ## Where the table comes from
 

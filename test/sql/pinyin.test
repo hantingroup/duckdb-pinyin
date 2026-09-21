@@ -441,6 +441,91 @@ FROM (SELECT list_value(CASE WHEN i % 3 = 0 THEN 'pīng' ELSE 'shǎng' END::PINY
 ----
 3000	1000	3000	1500
 
+# --- pinyin_pattern ---------------------------------------------------------
+
+# A pattern is one masked compare, and `pinyin_pattern` hands back its two
+# halves instead of performing it. The numbers below are the table in the
+# README, checked one row at a time.
+query I
+SELECT pinyin_pattern('?ang');
+----
+{'mask': 32512, 'value': 1536}
+
+query I
+SELECT pinyin_pattern('p?');
+----
+{'mask': 32799, 'value': 14}
+
+query I
+SELECT pinyin_pattern('zhong');
+----
+{'mask': 65311, 'value': 36374}
+
+# `zhong1` is `zhong` with the 阳平 field filled in, so the mask widens to the
+# whole u16 and the constant moves by exactly 阴平.
+query I
+SELECT pinyin_pattern('zhong1');
+----
+{'mask': 65535, 'value': 36502}
+
+query I
+SELECT pinyin_pattern('1');
+----
+{'mask': 224, 'value': 128}
+
+# `?` constrains nothing, so the mask is empty and the compare is a tautology;
+# `/` is the zero initial.
+query II
+SELECT pinyin_pattern('?'), pinyin_pattern('/');
+----
+{'mask': 0, 'value': 0}	{'mask': 32799, 'value': 2}
+
+# The fields are named, so the halves come back out by name.
+query II
+SELECT pinyin_pattern('?ang').mask, pinyin_pattern('?ang').value;
+----
+32512	1536
+
+# What the two are for: the mask and the constant reproduce `pinyin_match`
+# exactly. The form on the right is what the left one *becomes* once DuckDB
+# constant-folds the call away — the same compare, run by the engine itself.
+query TTTT
+SELECT pinyin_match('shǎng'::PINYIN, '?ang')::VARCHAR,
+       pinyin_match('pīng'::PINYIN, '?ang')::VARCHAR,
+       (('shǎng'::PINYIN::USMALLINT & pinyin_pattern('?ang').mask)
+            = pinyin_pattern('?ang').value)::VARCHAR,
+       (('pīng'::PINYIN::USMALLINT & pinyin_pattern('?ang').mask)
+            = pinyin_pattern('?ang').value)::VARCHAR;
+----
+true	false	true	false
+
+# The two agree on every pattern, over a column rather than a literal, which is
+# where the mask could only be wrong in a way a folded constant would hide.
+# 阴平 is `zhōng` (i % 6 = 0) and `pīng` (i % 6 = 2), so 2000 of the 6000.
+query I
+SELECT count(*)
+FROM (SELECT CASE i % 6 WHEN 0 THEN 'zhōng' WHEN 1 THEN 'zhòng' WHEN 2 THEN 'pīng'
+                        WHEN 3 THEN 'shǎng' WHEN 4 THEN 'liú' ELSE 'guó' END::PINYIN AS s
+      FROM range(6000) t(i)) v
+WHERE pinyin_match(s, '?1')
+  AND (s::USMALLINT & pinyin_pattern('?1').mask) = pinyin_pattern('?1').value;
+----
+2000
+
+# A NULL pattern has nothing to compile, so the answer is NULL.
+query I
+SELECT pinyin_pattern(NULL::VARCHAR);
+----
+NULL
+
+# A pattern that names nothing legal raises here too, and with the same message
+# as `pinyin_match` — the halves would otherwise be a mask that matches nothing,
+# which is a typo far more often than an intent.
+statement error
+SELECT pinyin_pattern('zzz');
+----
+Invalid pinyin pattern: 'zzz'
+
 # --- nulls ------------------------------------------------------------------
 
 query TT

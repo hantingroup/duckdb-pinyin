@@ -1,4 +1,4 @@
-//! `pinyin_match`, the one SQL function over `PINYIN`.
+//! The SQL functions over `PINYIN`.
 
 use super::pinyin::{self, Pattern};
 use duckdb::{ffi, ffi::duckdb_string_t, types::DuckString};
@@ -8,15 +8,18 @@ use std::{
     ptr, slice,
 };
 
-/// The SQL name of the function.
-const MATCH_FUNCTION_NAME: &str = "pinyin_match";
-
-/// Register the two `pinyin_match` overloads:
+/// Register the three functions:
 ///
 /// ```text
-/// pinyin_match(PINYIN,   VARCHAR) -> BOOLEAN   one syllable
-/// pinyin_match(PINYIN[], VARCHAR) -> BOOLEAN   a sequence of them
+/// pinyin_match(PINYIN,   VARCHAR) -> BOOLEAN                             one syllable
+/// pinyin_match(PINYIN[], VARCHAR) -> BOOLEAN                             a sequence of them
+/// pinyin_pattern(VARCHAR) -> STRUCT(mask USMALLINT, value USMALLINT)     what a pattern compiles to
 /// ```
+///
+/// `pinyin_pattern` is the fast path: its argument is a literal, so it has no
+/// column in it and DuckDB folds the whole call away at optimize time, leaving
+/// the `(value & mask) = constant` it returns as ordinary bitwise SQL. See its
+/// own doc comment below.
 ///
 /// A bare `USMALLINT[]` reaches the second overload through the implicit
 /// `USMALLINT[] -> PINYIN[]` cast registered in `lib.rs`, so there is no third
@@ -45,11 +48,16 @@ pub unsafe fn register(con: ffi::duckdb_connection, alias: &CStr) -> Result<(), 
         unsafe { ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT) };
     let mut varchar = unsafe { ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR) };
     let mut boolean = unsafe { ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN) };
-    if pinyin.is_null() || varchar.is_null() || boolean.is_null() {
+    // A second, unaliased USMALLINT for the two fields of `pinyin_pattern`'s
+    // return type. They are a mask and the constant it is compared against, not
+    // syllables, so the `PINYIN` alias would be a lie about what they hold.
+    let mut member = unsafe { ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT) };
+    if pinyin.is_null() || varchar.is_null() || boolean.is_null() || member.is_null() {
         unsafe {
             ffi::duckdb_destroy_logical_type(&mut pinyin);
             ffi::duckdb_destroy_logical_type(&mut varchar);
             ffi::duckdb_destroy_logical_type(&mut boolean);
+            ffi::duckdb_destroy_logical_type(&mut member);
         }
         return Err("could not create the pinyin_match logical types".into());
     }
@@ -59,11 +67,24 @@ pub unsafe fn register(con: ffi::duckdb_connection, alias: &CStr) -> Result<(), 
     // `PINYIN[]`, built from the aliased handle so the element type is the
     // registered one rather than a bare USMALLINT.
     let mut list = unsafe { ffi::duckdb_create_list_type(pinyin) };
-    if list.is_null() {
+
+    // `STRUCT(mask USMALLINT, value USMALLINT)`, the shape of a compiled
+    // pattern. The creation copies the member types, so `member` is still ours
+    // to destroy afterwards.
+    let mut members = [member, member];
+    let mut names = [c"mask".as_ptr(), c"value".as_ptr()];
+    let mut structure = unsafe {
+        ffi::duckdb_create_struct_type(members.as_mut_ptr(), names.as_mut_ptr(), 2)
+    };
+
+    if list.is_null() || structure.is_null() {
         unsafe {
             ffi::duckdb_destroy_logical_type(&mut pinyin);
             ffi::duckdb_destroy_logical_type(&mut varchar);
             ffi::duckdb_destroy_logical_type(&mut boolean);
+            ffi::duckdb_destroy_logical_type(&mut member);
+            ffi::duckdb_destroy_logical_type(&mut list);
+            ffi::duckdb_destroy_logical_type(&mut structure);
         }
         return Err("could not create the PINYIN[] logical type".into());
     }
@@ -71,6 +92,7 @@ pub unsafe fn register(con: ffi::duckdb_connection, alias: &CStr) -> Result<(), 
     let result = unsafe {
         register_one(
             con,
+            c"pinyin_match",
             &[pinyin, varchar],
             boolean,
             Some(pinyin_match_function),
@@ -78,9 +100,19 @@ pub unsafe fn register(con: ffi::duckdb_connection, alias: &CStr) -> Result<(), 
         .and_then(|()| {
             register_one(
                 con,
+                c"pinyin_match",
                 &[list, varchar],
                 boolean,
                 Some(pinyin_match_array_function),
+            )
+        })
+        .and_then(|()| {
+            register_one(
+                con,
+                c"pinyin_pattern",
+                &[varchar],
+                structure,
+                Some(pinyin_pattern_function),
             )
         })
     };
@@ -89,15 +121,16 @@ pub unsafe fn register(con: ffi::duckdb_connection, alias: &CStr) -> Result<(), 
         ffi::duckdb_destroy_logical_type(&mut pinyin);
         ffi::duckdb_destroy_logical_type(&mut varchar);
         ffi::duckdb_destroy_logical_type(&mut boolean);
+        ffi::duckdb_destroy_logical_type(&mut member);
         ffi::duckdb_destroy_logical_type(&mut list);
+        ffi::duckdb_destroy_logical_type(&mut structure);
     }
 
     result
 }
 
-/// Build and register one `pinyin_match` overload. The logical types are
-/// borrowed: the caller keeps ownership of every handle passed in, including on
-/// failure.
+/// Build and register one scalar function. The logical types are borrowed: the
+/// caller keeps ownership of every handle passed in, including on failure.
 ///
 /// # Safety
 ///
@@ -105,17 +138,18 @@ pub unsafe fn register(con: ffi::duckdb_connection, alias: &CStr) -> Result<(), 
 /// live `duckdb_logical_type`.
 unsafe fn register_one(
     con: ffi::duckdb_connection,
+    name: &CStr,
     parameters: &[ffi::duckdb_logical_type],
     returns: ffi::duckdb_logical_type,
     callback: ffi::duckdb_scalar_function_t,
 ) -> Result<(), Box<dyn Error>> {
     let mut function = unsafe { ffi::duckdb_create_scalar_function() };
     if function.is_null() {
-        return Err("could not create a pinyin_match scalar function".into());
+        return Err(format!("could not create the {} scalar function", name.to_string_lossy()).into());
     }
 
     unsafe {
-        ffi::duckdb_scalar_function_set_name(function, c"pinyin_match".as_ptr());
+        ffi::duckdb_scalar_function_set_name(function, name.as_ptr());
         for parameter in parameters {
             ffi::duckdb_scalar_function_add_parameter(function, *parameter);
         }
@@ -127,7 +161,7 @@ unsafe fn register_one(
     unsafe { ffi::duckdb_destroy_scalar_function(&mut function) };
 
     if registered != ffi::duckdb_state_DuckDBSuccess {
-        return Err(format!("could not register {MATCH_FUNCTION_NAME}").into());
+        return Err(format!("could not register {}", name.to_string_lossy()).into());
     }
     Ok(())
 }
@@ -400,5 +434,114 @@ unsafe extern "C" fn pinyin_match_array_function(
         };
 
         unsafe { *answers.add(i) = matched };
+    }
+}
+
+/// `pinyin_pattern(VARCHAR) -> STRUCT(mask USMALLINT, value USMALLINT)`, the
+/// compiled form of a pattern.
+///
+/// A pattern is one masked compare, and this hands back its two halves rather
+/// than performing it, so that the compare can be left to DuckDB. That is the
+/// whole point: the argument here is a literal, so the call contains no column,
+/// DuckDB's constant folding evaluates it once at optimize time and drops it,
+/// and what is left is `(s & mask) = value` — ordinary bitwise SQL on the
+/// packed syllable, which the engine can run over the column itself.
+///
+/// ```sql
+/// SELECT * FROM t WHERE (s & pinyin_pattern('?ang').mask)
+///                     = pinyin_pattern('?ang').value;
+/// ```
+///
+/// The pattern appears twice there and is still evaluated once. `pinyin_match`
+/// cannot be folded this way — its first argument is the column, so the call
+/// can never leave the per-row path — which is what makes it several times
+/// slower over a large scan even though the work per row is the same compare.
+///
+/// Unlike `pinyin_match`, which answers `false` for a list with no syllable at
+/// the position asked about, the bitwise form of an expression like
+/// `(p[1] & mask) = value` answers `NULL` for one. Both filter the row out, so
+/// the difference only shows if the result is projected rather than filtered.
+///
+/// # Safety
+///
+/// Called by DuckDB with the vectors registered above.
+unsafe extern "C" fn pinyin_pattern_function(
+    info: ffi::duckdb_function_info,
+    input: ffi::duckdb_data_chunk,
+    output: ffi::duckdb_vector,
+) {
+    let count = unsafe { ffi::duckdb_data_chunk_get_size(input) } as usize;
+    let patterns = unsafe { ffi::duckdb_data_chunk_get_vector(input, 0) };
+
+    let raw_patterns = unsafe { ffi::duckdb_vector_get_data(patterns) }.cast::<duckdb_string_t>();
+    let pattern_validity = unsafe { ffi::duckdb_vector_get_validity(patterns) };
+
+    // A STRUCT vector holds no values of its own: each field is a child vector
+    // of that field's type, which is where the two numbers go. Both are
+    // USMALLINT and both are written for every valid row, so neither child ever
+    // needs a null mask of its own — a row is null by virtue of the parent.
+    let mask_out = unsafe { ffi::duckdb_struct_vector_get_child(output, 0) };
+    let value_out = unsafe { ffi::duckdb_struct_vector_get_child(output, 1) };
+    let masks = unsafe { ffi::duckdb_vector_get_data(mask_out) }.cast::<u16>();
+    let values = unsafe { ffi::duckdb_vector_get_data(value_out) }.cast::<u16>();
+
+    unsafe { ffi::duckdb_vector_ensure_validity_writable(output) };
+    let out_validity = unsafe { ffi::duckdb_vector_get_validity(output) };
+
+    // Same pattern cache as the two overloads above, and for the same reason:
+    // a query repeats one literal on every row and compiling it is the
+    // expensive half. Here it matters twice over — a repeated literal arrives
+    // as a constant *and* folds, so the cache only earns its keep on the
+    // fallback of a pattern that comes from a column.
+    let mut cached_bits = 0u128;
+    let mut cached_key: Vec<u8> = Vec::new();
+    let mut cached = Pattern::Never;
+    let mut have_cached = false;
+
+    for i in 0..count {
+        if !unsafe { row_is_valid(pattern_validity, i) } {
+            // No pattern, so nothing to compile and no answer to give.
+            unsafe { ffi::duckdb_validity_set_row_validity(out_validity, i as ffi::idx_t, false) };
+            continue;
+        }
+
+        let bits = unsafe { raw_string_bits(raw_patterns, i) };
+        if !have_cached || bits != cached_bits {
+            let mut raw = unsafe { *raw_patterns.add(i) };
+            let text = DuckString::new(&mut raw).as_str();
+
+            if !have_cached || cached_key.as_slice() != text.as_bytes() {
+                let pattern = pinyin::compile_pattern(&text);
+                if pattern == Pattern::Never {
+                    // Same reasoning as the overloads: a pattern that names
+                    // nothing legal is a typo, so say so rather than quietly
+                    // handing back a mask that matches nothing.
+                    match CString::new(format!("Invalid pinyin pattern: '{text}'")) {
+                        Ok(message) => unsafe {
+                            ffi::duckdb_scalar_function_set_error(info, message.as_ptr())
+                        },
+                        Err(_) => unsafe {
+                            ffi::duckdb_scalar_function_set_error(
+                                info,
+                                c"invalid pinyin pattern".as_ptr(),
+                            )
+                        },
+                    }
+                    return;
+                }
+                cached_key.clear();
+                cached_key.extend_from_slice(text.as_bytes());
+                cached = pattern;
+                have_cached = true;
+            }
+            cached_bits = bits;
+        }
+
+        if let Pattern::Mask { mask, expect } = cached {
+            unsafe {
+                *masks.add(i) = mask;
+                *values.add(i) = expect;
+            }
+        }
     }
 }
