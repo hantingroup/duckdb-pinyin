@@ -88,7 +88,7 @@ which gives these masks:
 
 | field    | mask       | meaning                                                                                                                         |
 | -------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| 声母     | `0x801F` | base plus the variant bit, so`ch` is one value, not `c` + something                                                         |
+| 声母     | `0x801F` | base plus the variant bit, so `ch` is one value, not `c` + something                                                         |
 | 韵母     | `0x7F00` |                                                                                                                                 |
 | 声调     | `0x00E0` | `0x00` no tone written, `0x20` an explicit `0`, `0x60` 轻声, `0x80` 阴平, `0xA0` 阳平, `0xC0` 上声, `0xE0` 去声 |
 | syllable | `0xFF1F` | everything but the 声调                                                                                                         |
@@ -148,7 +148,7 @@ costs a load and an `and`.
 | ------------- | ---------------------------- | ---------------------- |
 | `p?`, `p` | 声母 p, everything else free | `& 0x801F == 0x000E` |
 | `?ang`      | 韵母 ang, 声母 and 声调 free | `& 0x7F00 == 0x0600` |
-| `zhong`     | 声母 and 韵母 of`zhong`    | `& 0xFF1F == 0x8E16` |
+| `zhong`     | 声母 and 韵母 of `zhong`    | `& 0xFF1F == 0x8E16` |
 | `zhong1`    | ... and 阴平                 | `& 0xFFFF == 0x8E96` |
 | `1`         | any syllable in 阴平         | `& 0x00E0 == 0x0080` |
 | `?`, `*`  | any syllable                 | matches all            |
