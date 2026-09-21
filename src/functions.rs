@@ -208,11 +208,123 @@ unsafe fn raw_string_bits(patterns: *const duckdb_string_t, row: usize) -> u128 
     unsafe { ptr::read_unaligned(patterns.add(row).cast::<u128>()) }
 }
 
+/// The last pattern compiled, so that a query repeating one literal does not
+/// compile it once for every row it is compared against.
+///
+/// Compiling is the expensive half of matching, and a query puts the same
+/// pattern on every row, so the last one is almost always the next one. Whether
+/// that is so is decided on the raw bits of the `duckdb_string_t` rather than on
+/// the text: `DuckString::as_str` is a `from_utf8_lossy` over
+/// `duckdb_string_t_length` and `duckdb_string_t_data`, two calls out through
+/// the C API table, and paying that on every row to rediscover that a literal
+/// has not changed was most of what these functions cost. Equal bits mean equal
+/// strings; differing bits mean only "look closer", which is what the bytes kept
+/// alongside are for.
+///
+/// `T` is whatever a compiled pattern is to the caller: a [`Pattern`] where one
+/// syllable is being matched, a `Vec<Elem>` where a sequence is.
+struct PatternCache<T> {
+    /// The raw bits of the pattern the rest of this holds.
+    bits: u128,
+    /// Its text, to compare a differing-bits row against.
+    key: Vec<u8>,
+    /// Its compiled form, or `None` before anything has been compiled.
+    compiled: Option<T>,
+}
+
+impl<T> PatternCache<T> {
+    const fn new() -> Self {
+        PatternCache { bits: 0, key: Vec::new(), compiled: None }
+    }
+
+    /// The compiled form of row `row`'s pattern, compiling it only if it is not
+    /// the one already in hand.
+    ///
+    /// `compile` answers `None` for a pattern that names nothing legal, and that
+    /// text comes back as the `Err` for the caller to report.
+    ///
+    /// # Safety
+    ///
+    /// `patterns` must point at at least `row + 1` initialised `duckdb_string_t`,
+    /// which is what a flattened `VARCHAR` vector is.
+    #[inline]
+    unsafe fn get<'a>(
+        &'a mut self,
+        patterns: *const duckdb_string_t,
+        row: usize,
+        compile: impl Fn(&str) -> Option<T>,
+    ) -> Result<&'a T, String> {
+        let bits = unsafe { raw_string_bits(patterns, row) };
+        if self.compiled.is_none() || bits != self.bits {
+            let mut raw = unsafe { *patterns.add(row) };
+            let text = DuckString::new(&mut raw).as_str();
+
+            // A row holding the same pattern stored somewhere else — a VARCHAR
+            // column rather than a folded literal — still reuses the compiled
+            // form, and only a genuinely new pattern is worth compiling. The
+            // `None` test is not redundant with the one above: an empty key and
+            // an empty pattern are the same bytes, so the first row would
+            // otherwise compare equal to a cache holding nothing.
+            if self.compiled.is_none() || self.key.as_slice() != text.as_bytes() {
+                match compile(&text) {
+                    Some(compiled) => {
+                        self.key.clear();
+                        self.key.extend_from_slice(text.as_bytes());
+                        self.compiled = Some(compiled);
+                    }
+                    None => return Err(text.into_owned()),
+                }
+            }
+            self.bits = bits;
+        }
+
+        // Either just set above or already in hand — the outer test is what
+        // admits a row to this point.
+        Ok(self.compiled.as_ref().expect("a pattern was compiled above"))
+    }
+}
+
+/// [`pinyin::compile_pattern`] as the `Option` a [`PatternCache`] asks for.
+///
+/// A pattern that names nothing legal compiles to `Pattern::Never`, which is
+/// this one spelling of failure restated as the one the cache checks for.
+fn compile_one(text: &str) -> Option<Pattern> {
+    match pinyin::compile_pattern(text) {
+        Pattern::Never => None,
+        pattern => Some(pattern),
+    }
+}
+
+/// Report a pattern that names nothing legal and stop the chunk.
+///
+/// Such a pattern is a typo far more often than it is an intent to match
+/// nothing, so it is an error rather than a quiet `false` for every row — and
+/// the message names the pattern, since the query that hit it may have had
+/// millions of rows and only one of them wrong.
+///
+/// The caller must `return` immediately: this sets the error on the chunk, and
+/// DuckDB discards whatever the callback writes after that.
+///
+/// # Safety
+///
+/// `info` must be the function info of the chunk being computed.
+unsafe fn fail_invalid_pattern(info: ffi::duckdb_function_info, text: &str) {
+    // `CString::new` fails only on an interior NUL, which a pattern decoded from
+    // a `VARCHAR` cannot contain. The fallback costs nothing on a path that is
+    // already giving up, and a panic there would be worse.
+    match CString::new(format!("Invalid pinyin pattern: '{text}'")) {
+        Ok(message) => unsafe { ffi::duckdb_scalar_function_set_error(info, message.as_ptr()) },
+        Err(_) => unsafe {
+            ffi::duckdb_scalar_function_set_error(info, c"invalid pinyin pattern".as_ptr())
+        },
+    }
+}
+
 /// Match every row of the chunk and write the answers out.
 ///
 /// DuckDB flattens the input vectors before calling a plain scalar function, so
 /// both are read as flat arrays. The `'p?'` in a query is one flat vector of
-/// the same bytes repeated, which is what makes the pattern cache below pay off.
+/// the same bytes repeated, which is what makes the pattern cache pay off.
 ///
 /// # Safety
 ///
@@ -238,22 +350,7 @@ unsafe extern "C" fn pinyin_match_function(
     let answers = unsafe { ffi::duckdb_vector_get_data(output) }.cast::<bool>();
     let out_validity = unsafe { ffi::duckdb_vector_get_validity(output) };
 
-    // A query repeats one literal pattern on every row, and compiling it is the
-    // expensive half of the work, so remember the last one. Where the rows
-    // disagree this is one recompile per distinct pattern, which is what a fresh
-    // compile would have cost anyway.
-    //
-    // Whether the pattern is the one already in hand is decided on the raw bits
-    // of the `duckdb_string_t`, not on the text: `DuckString::as_str` is a
-    // `from_utf8_lossy` over `duckdb_string_t_length` and `duckdb_string_t_data`,
-    // two calls out through the C API table, and paying that on every row to
-    // rediscover that a literal has not changed was most of what this function
-    // cost. Equal bits mean equal strings; differing bits mean only "look
-    // closer", which is what the text comparison below is for.
-    let mut cached_bits = 0u128;
-    let mut cached_key: Vec<u8> = Vec::new();
-    let mut cached = Pattern::Never;
-    let mut have_cached = false;
+    let mut cache = PatternCache::new();
 
     for i in 0..count {
         let valid = unsafe { row_is_valid(value_validity, i) && row_is_valid(pattern_validity, i) };
@@ -265,40 +362,13 @@ unsafe extern "C" fn pinyin_match_function(
             continue;
         }
 
-        let bits = unsafe { raw_string_bits(raw_patterns, i) };
-        if !have_cached || bits != cached_bits {
-            let mut raw = unsafe { *raw_patterns.add(i) };
-            let text = DuckString::new(&mut raw).as_str();
-
-            // A row holding the same pattern stored somewhere else — a VARCHAR
-            // column rather than a folded literal — still reuses the compiled
-            // form, and only a genuinely new pattern is worth compiling.
-            if !have_cached || cached_key.as_slice() != text.as_bytes() {
-                let pattern = pinyin::compile_pattern(&text);
-                if pattern == Pattern::Never {
-                    // A pattern that names nothing legal is a typo far more
-                    // often than it is an intent to match nothing, so say so
-                    // rather than quietly returning false for every row.
-                    match CString::new(format!("Invalid pinyin pattern: '{text}'")) {
-                        Ok(message) => unsafe {
-                            ffi::duckdb_scalar_function_set_error(info, message.as_ptr())
-                        },
-                        Err(_) => unsafe {
-                            ffi::duckdb_scalar_function_set_error(
-                                info,
-                                c"invalid pinyin pattern".as_ptr(),
-                            )
-                        },
-                    }
-                    return;
-                }
-                cached_key.clear();
-                cached_key.extend_from_slice(text.as_bytes());
-                cached = pattern;
-                have_cached = true;
+        let cached = match unsafe { cache.get(raw_patterns, i, compile_one) } {
+            Ok(cached) => cached,
+            Err(text) => {
+                unsafe { fail_invalid_pattern(info, &text) };
+                return;
             }
-            cached_bits = bits;
-        }
+        };
 
         unsafe { *answers.add(i) = cached.matches(*values.add(i)) };
     }
@@ -338,19 +408,7 @@ unsafe extern "C" fn pinyin_match_array_function(
     let answers = unsafe { ffi::duckdb_vector_get_data(output) }.cast::<bool>();
     let out_validity = unsafe { ffi::duckdb_vector_get_validity(output) };
 
-    // The last compiled pattern, kept so that a query repeating one literal does
-    // not recompile it per row. Held as pieces rather than an `Option` so that
-    // the comparison below borrows nothing that the update in the `None` arm
-    // would have to fight with.
-    //
-    // As in the one-syllable overload, the cheap "is this still the same
-    // pattern" test is the raw bits of the `duckdb_string_t` — decoding costs
-    // two calls out through the C API table plus a UTF-8 scan, none of which is
-    // worth paying per row to rediscover an unchanged literal.
-    let mut cached_bits = 0u128;
-    let mut cached_key: Vec<u8> = Vec::new();
-    let mut cached_elems: Vec<pinyin::Elem> = Vec::new();
-    let mut have_cached = false;
+    let mut cache: PatternCache<Vec<pinyin::Elem>> = PatternCache::new();
 
     // Only the null-bearing path below stages a row's syllables here; a row
     // with none needs no copy at all. Reused across rows either way.
@@ -366,40 +424,13 @@ unsafe extern "C" fn pinyin_match_array_function(
             continue;
         }
 
-        let bits = unsafe { raw_string_bits(raw_patterns, i) };
-        if !have_cached || bits != cached_bits {
-            let mut raw = unsafe { *raw_patterns.add(i) };
-            let text = DuckString::new(&mut raw).as_str();
-
-            if !have_cached || cached_key.as_slice() != text.as_bytes() {
-                match pinyin::compile_sequence(&text) {
-                    Some(elems) => {
-                        cached_key.clear();
-                        cached_key.extend_from_slice(text.as_bytes());
-                        cached_elems = elems;
-                        have_cached = true;
-                    }
-                    None => {
-                        // Same reasoning as the one-syllable overload: a pattern
-                        // that names nothing legal is a typo, so say so rather
-                        // than quietly returning false for every row.
-                        match CString::new(format!("Invalid pinyin pattern: '{text}'")) {
-                            Ok(message) => unsafe {
-                                ffi::duckdb_scalar_function_set_error(info, message.as_ptr())
-                            },
-                            Err(_) => unsafe {
-                                ffi::duckdb_scalar_function_set_error(
-                                    info,
-                                    c"invalid pinyin pattern".as_ptr(),
-                                )
-                            },
-                        }
-                        return;
-                    }
-                }
+        let cached = match unsafe { cache.get(raw_patterns, i, pinyin::compile_sequence) } {
+            Ok(cached) => cached,
+            Err(text) => {
+                unsafe { fail_invalid_pattern(info, &text) };
+                return;
             }
-            cached_bits = bits;
-        }
+        };
 
         let entry = unsafe { *entries.add(i) };
         let start = entry.offset as usize;
@@ -412,7 +443,7 @@ unsafe extern "C" fn pinyin_match_array_function(
         // slice, with no staging copy and no per-element validity test.
         let matched = if child_validity.is_null() {
             let row = unsafe { slice::from_raw_parts(child_values.add(start), length) };
-            pinyin::match_sequence(&cached_elems, row)
+            pinyin::match_sequence(cached, row)
         } else {
             syllables.clear();
             let mut null_element = false;
@@ -430,7 +461,7 @@ unsafe extern "C" fn pinyin_match_array_function(
                 }
                 continue;
             }
-            pinyin::match_sequence(&cached_elems, &syllables)
+            pinyin::match_sequence(cached, &syllables)
         };
 
         unsafe { *answers.add(i) = matched };
@@ -488,15 +519,10 @@ unsafe extern "C" fn pinyin_pattern_function(
     unsafe { ffi::duckdb_vector_ensure_validity_writable(output) };
     let out_validity = unsafe { ffi::duckdb_vector_get_validity(output) };
 
-    // Same pattern cache as the two overloads above, and for the same reason:
-    // a query repeats one literal on every row and compiling it is the
-    // expensive half. Here it matters twice over — a repeated literal arrives
-    // as a constant *and* folds, so the cache only earns its keep on the
-    // fallback of a pattern that comes from a column.
-    let mut cached_bits = 0u128;
-    let mut cached_key: Vec<u8> = Vec::new();
-    let mut cached = Pattern::Never;
-    let mut have_cached = false;
+    // The same cache the overloads use, though here it rarely earns anything: a
+    // repeated literal is a constant, and a constant folds, so the per-row path
+    // this is on is the fallback of a pattern that comes from a column.
+    let mut cache = PatternCache::new();
 
     for i in 0..count {
         if !unsafe { row_is_valid(pattern_validity, i) } {
@@ -505,39 +531,15 @@ unsafe extern "C" fn pinyin_pattern_function(
             continue;
         }
 
-        let bits = unsafe { raw_string_bits(raw_patterns, i) };
-        if !have_cached || bits != cached_bits {
-            let mut raw = unsafe { *raw_patterns.add(i) };
-            let text = DuckString::new(&mut raw).as_str();
-
-            if !have_cached || cached_key.as_slice() != text.as_bytes() {
-                let pattern = pinyin::compile_pattern(&text);
-                if pattern == Pattern::Never {
-                    // Same reasoning as the overloads: a pattern that names
-                    // nothing legal is a typo, so say so rather than quietly
-                    // handing back a mask that matches nothing.
-                    match CString::new(format!("Invalid pinyin pattern: '{text}'")) {
-                        Ok(message) => unsafe {
-                            ffi::duckdb_scalar_function_set_error(info, message.as_ptr())
-                        },
-                        Err(_) => unsafe {
-                            ffi::duckdb_scalar_function_set_error(
-                                info,
-                                c"invalid pinyin pattern".as_ptr(),
-                            )
-                        },
-                    }
-                    return;
-                }
-                cached_key.clear();
-                cached_key.extend_from_slice(text.as_bytes());
-                cached = pattern;
-                have_cached = true;
+        let cached = match unsafe { cache.get(raw_patterns, i, compile_one) } {
+            Ok(cached) => cached,
+            Err(text) => {
+                unsafe { fail_invalid_pattern(info, &text) };
+                return;
             }
-            cached_bits = bits;
-        }
+        };
 
-        if let Pattern::Mask { mask, expect } = cached {
+        if let Pattern::Mask { mask, expect } = *cached {
             unsafe {
                 *masks.add(i) = mask;
                 *values.add(i) = expect;
