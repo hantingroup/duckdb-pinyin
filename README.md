@@ -275,10 +275,10 @@ The pattern is written twice above and is still evaluated once. A macro writes
 it once:
 
 ```sql
-CREATE MACRO pinyin_like(s, pat) AS
+CREATE MACRO pinyin_match_const(s, pat) AS
     ((s & pinyin_pattern(pat).mask) = pinyin_pattern(pat).value);
 
-SELECT * FROM t WHERE pinyin_like(s, '?ang');
+SELECT * FROM t WHERE pinyin_match_const(s, '?ang');
 ```
 
 Macros are expanded while binding, before the optimizer runs, so this folds
@@ -334,9 +334,8 @@ python tools/gen_pinyin_table.py tools/pinyin-data-0.15.0.txt crates/core/src/pi
 It is built from [`mozillazg/pinyin-data`](https://github.com/mozillazg/pinyin-data)
 (MIT), which supplies the *inventory* of 426 syllables. The bit layout and the
 orthography-to-phoneme split follow
-[`WFLing-seaer/pinyinparser`](https://github.com/WFLing-seaer/pinyinparser) —
-which carries no license, so no part of it is copied. Only the encoding rules
-are, reimplemented in `crates/core/src/pinyin.rs`; `tools/gen_pinyin_table.py` states them.
+[`WFLing-seaer/pinyinparser`](https://github.com/WFLing-seaer/pinyinparser) and are
+implemented in `crates/core/src/pinyin.rs`; `tools/gen_pinyin_table.py` states them.
 
 ## Testing
 
