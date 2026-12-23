@@ -371,3 +371,8 @@ make configure
 make debug
 make test_debug
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). The generated syllable table is derived from
+[`mozillazg/pinyin-data`](https://github.com/mozillazg/pinyin-data) (MIT).
