@@ -1,0 +1,11 @@
+[package]
+name = "pinyin"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+duckdb-neo.workspace = true
+pinyin_core.workspace = true

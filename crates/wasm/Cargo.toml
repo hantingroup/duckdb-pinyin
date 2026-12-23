@@ -1,0 +1,12 @@
+[package]
+name = "pinyin_wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "pinyin"
+crate-type = ["staticlib"]
+
+[dependencies]
+duckdb-neo.workspace = true
+pinyin_core.workspace = true

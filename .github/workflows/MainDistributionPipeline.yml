@@ -15,15 +15,15 @@ concurrency:
 jobs:
   duckdb-stable-build:
     name: Build extension binaries
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v1.5-variegata
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
-      duckdb_version: v1.5.5
-      ci_tools_version: v1.5-variegata
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
       extension_name: pinyin
       extra_toolchains: rust;python3
-      # The wasm archs are on. The template's `src/wasm_lib.rs` shim re-roots the
-      # crate one directory down, so `src/lib.rs`'s submodules only resolve under
-      # both roots because they carry `#[path]` — see that block.
+      # The wasm archs are on. The Makefile builds the workspace's `pinyin_wasm`
+      # staticlib for them; `crates/wasm` carries the same entrypoint as
+      # `crates/native`.
       #
       # Worth knowing what this job does and does not check: it compiles, links
       # and uploads the wasm artifact, and nothing loads it. A green run means it

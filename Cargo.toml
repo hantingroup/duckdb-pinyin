@@ -1,29 +1,16 @@
-[package]
-name = "pinyin"
+[workspace]
+members = ["crates/core", "crates/native", "crates/wasm"]
+default-members = ["crates/native"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[lib]
-crate-type = ["cdylib"]
+[workspace.dependencies]
+duckdb-neo = { version = "=0.20001.0", features = ["build-extension"] }
+pinyin_core = { path = "crates/core" }
 
 [profile.release]
 lto = true
 strip = true
-
-[[example]]
-# The wasm target needs a `staticlib` and native needs a `cdylib`, and
-# crate-type cannot be selected per target, so `src/wasm_lib.rs` re-compiles the
-# crate as this example. That shim is a plain `mod lib;`, which re-roots the
-# crate one directory down — see the `#[path]` block in `src/lib.rs` for what
-# keeps the submodules resolving to `src/*.rs` under both roots.
-name = "pinyin"
-path = "src/wasm_lib.rs"
-crate-type = ["staticlib"]
-
-[dependencies]
-# `loadable-extension` is what lets the crate register into a DuckDB it was not
-# linked against. It brings in `vtab` with it, which is where `types` (and so
-# `DuckString`) lives. The `vscalar` feature is deliberately absent: it exists
-# for the `VScalar` trait, which builds its argument marshalling on the Arrow
-# C data interface, and every function here reads DuckDB's vectors directly.
-duckdb = { version = "~1.10505.0", features = ["loadable-extension"] }

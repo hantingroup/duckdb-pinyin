@@ -207,11 +207,7 @@ fn marked(spelling: &str, tone: Tone) -> Option<String> {
         .position(|c| *c == 'a')
         .or_else(|| chars.iter().position(|c| *c == 'o'))
         .or_else(|| chars.iter().position(|c| *c == 'e'))
-        .or_else(|| {
-            chars
-                .iter()
-                .rposition(|c| matches!(c, 'i' | 'u' | 'ü'))
-        })?;
+        .or_else(|| chars.iter().rposition(|c| matches!(c, 'i' | 'u' | 'ü')))?;
 
     let source = chars[target];
     let marked = mark_vowel(source, tone)?;
@@ -473,10 +469,7 @@ fn split_written_initial(spelling: &str) -> Option<(Initial, &str)> {
     ];
     for name in WRITTEN {
         if let Some(rest) = spelling.strip_prefix(name) {
-            let initial = INITIALS
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, i)| *i)?;
+            let initial = INITIALS.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)?;
             return Some((initial, rest));
         }
     }

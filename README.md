@@ -35,6 +35,10 @@ This delegates to cargo and turns the resulting shared library into a loadable
 extension by appending a binary footer, written to
 `build/debug/extension/pinyin/pinyin.duckdb_extension`.
 
+The extension targets DuckDB `v2.0.1` through the C API v2 (`duckdb-neo`), so
+the binary loads only into that exact DuckDB version. `upgrade.sh` updates the
+DuckDB, `duckdb-neo` and `api_version` pins together.
+
 ## Running it
 
 Local extensions have to be loaded unsigned:
@@ -321,10 +325,10 @@ Two differences to know, both from leaving the function behind:
 
 ## Where the table comes from
 
-`src/pinyin_data.rs` is generated and **must not be edited by hand**:
+`crates/core/src/pinyin_data.rs` is generated and **must not be edited by hand**:
 
 ```shell
-python tools/gen_pinyin_table.py tools/pinyin-data-0.15.0.txt src/pinyin_data.rs
+python tools/gen_pinyin_table.py tools/pinyin-data-0.15.0.txt crates/core/src/pinyin_data.rs
 ```
 
 It is built from [`mozillazg/pinyin-data`](https://github.com/mozillazg/pinyin-data)
@@ -332,7 +336,7 @@ It is built from [`mozillazg/pinyin-data`](https://github.com/mozillazg/pinyin-d
 orthography-to-phoneme split follow
 [`WFLing-seaer/pinyinparser`](https://github.com/WFLing-seaer/pinyinparser) —
 which carries no license, so no part of it is copied. Only the encoding rules
-are, reimplemented in `src/pinyin.rs`; `tools/gen_pinyin_table.py` states them.
+are, reimplemented in `crates/core/src/pinyin.rs`; `tools/gen_pinyin_table.py` states them.
 
 ## Testing
 
@@ -355,11 +359,15 @@ tests a binary older than the source.
 
 ### Version switching
 
-To test against a different DuckDB, throw away the configure step first:
+The C API v2 ABI is pinned to an exact DuckDB version (see
+`TARGET_DUCKDB_VERSION` in the Makefile). To move it, run
+`./upgrade.sh NEO_VERSION MACROS_VERSION` (for example
+`./upgrade.sh 0.20001.0 1.20001.0`), then throw away the configure step and
+rebuild:
 
 ```shell
 make clean_all
-DUCKDB_TEST_VERSION=v1.3.2 make configure
+make configure
 make debug
 make test_debug
 ```
