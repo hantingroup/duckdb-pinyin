@@ -11,7 +11,7 @@ EXTENSION_NAME=pinyin
 USE_UNSTABLE_C_API=1
 
 # Target DuckDB version
-TARGET_DUCKDB_VERSION=v1.5.5
+TARGET_DUCKDB_VERSION=v1.5.6
 
 all: configure debug
 

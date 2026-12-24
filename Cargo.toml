@@ -2,6 +2,7 @@
 name = "pinyin"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [lib]
 crate-type = ["cdylib"]
@@ -26,4 +27,4 @@ crate-type = ["staticlib"]
 # `DuckString`) lives. The `vscalar` feature is deliberately absent: it exists
 # for the `VScalar` trait, which builds its argument marshalling on the Arrow
 # C data interface, and every function here reads DuckDB's vectors directly.
-duckdb = { version = "~1.10505.0", features = ["loadable-extension"] }
+duckdb = { version = "~1.10506.0", features = ["loadable-extension"] }
